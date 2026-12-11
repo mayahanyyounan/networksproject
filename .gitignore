@@ -1,0 +1,12 @@
+__pycache__/
+results/
+results_old/
+old_results/
+analysis/
+*.pcap
+_run_*
+server_*.csv
+server_metrics.json
+worker_*_log.csv
+worker_*_summary.csv
+tes
