@@ -13,7 +13,7 @@ from harness import BASE, SUMMARY_HEADER, TOTAL_TASKS, run_once
 
 LEVELS = [0, 5, 10, 15, 20]
 WORKER_QUIT = 5
-SERVER_TIMEOUT = 300
+SERVER_TIMEOUT = 600   # 20% loss can need several minutes per run
 
 
 def check(m):
@@ -27,12 +27,14 @@ def check(m):
 
 def main():
     runs = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    # optional 2nd argument: comma-separated loss levels, e.g.  sudo python3 test_loss_sweep.py 3 20
+    levels = [int(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else LEVELS
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = BASE / "results"
     out_dir.mkdir(exist_ok=True)
     failed = 0
 
-    for loss in LEVELS:
+    for loss in levels:
         name = f"sweep_loss{loss}"
         netem = ["loss", f"{loss}%"] if loss else None
         rows = []
@@ -53,7 +55,7 @@ def main():
             w.writerows(rows)
         print(f"\n[sweep] loss {loss}% done -> {path}")
 
-    total = runs * len(LEVELS)
+    total = runs * len(levels)
     print(f"\n{total - failed}/{total} sweep runs passed.")
     sys.exit(0 if failed == 0 else 1)
 

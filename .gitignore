@@ -1,9 +1,6 @@
 __pycache__/
-results/
 results_old/
 old_results/
-analysis/
-*.pcap
 _run_*
 server_*.csv
 server_metrics.json

@@ -1,0 +1,5 @@
+date: 2026-12-11T02:18:45+02:00
+kernel: Linux Jana 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 GNU/Linux
+python: Python 3.14.4
+tc: tc utility, iproute2-6.19.0, libbpf 1.6.3
+RUNS=5 SWEEP_RUNS=3 FRAG_RUNS=1
