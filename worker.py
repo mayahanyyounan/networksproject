@@ -1,7 +1,7 @@
 """RJDAP worker (compute node).
 
 Usage: python worker.py <server_ip> <server_port> <worker_id> [quit_after_seconds]
-Needs protocol.py (your pack/unpack code) in the same folder.
+Needs protocol.py in the same folder.
 """
 import csv
 import hashlib
@@ -10,6 +10,7 @@ import struct
 import sys
 import threading
 import time
+from collections import OrderedDict
 
 from protocol import (
     VERSION, WORKER_JOIN, HEARTBEAT, TASK_DISPATCH, TASK_RESULT, ACK_RESULT,
@@ -21,10 +22,13 @@ TYPE_NAMES = {WORKER_JOIN: "JOIN", HEARTBEAT: "HEARTBEAT",
               TASK_DISPATCH: "DISPATCH", TASK_RESULT: "RESULT",
               ACK_RESULT: "ACK"}
 
-HEARTBEAT_INTERVAL = 1.0    # seconds between heartbeats
-INITIAL_RTO = 0.2           # first wait for an ACK (seconds)
+HEARTBEAT_INTERVAL = 0.8    # seconds between heartbeats (below the server's 1.0 s suspect threshold)
+INITIAL_RTO = 0.3           # first wait for an ACK (seconds); tolerates up to 150 ms delay
 MAX_RTO = 2.0               # backoff ceiling
 MAX_TRIES = 6               # retransmit cap -> never retransmit forever
+MAX_FRAGMENTS = 64          # defensive limit for a fragmented dispatch
+FRAGMENT_TTL = 10.0         # discard incomplete payloads after 10 seconds
+DONE_CACHE_LIMIT = 10000    # enough for the required 1,000-task run
 
 
 def now_ms16():
@@ -34,11 +38,14 @@ def now_ms16():
 
 def compute(range_start, range_end, target_prefix):
     """Find the first n in [start, end) whose SHA-256 starts with the
-    16-bit target prefix. The server MUST use the same rule.
-    Returns (found, value)."""
+    16-bit target prefix. Returns (found, value)."""
+    if isinstance(target_prefix, bytes):
+        target_prefix = int.from_bytes(target_prefix, 'big')
+    prefix16 = target_prefix & 0xFFFF
+
     for n in range(range_start, range_end):
         digest = hashlib.sha256(struct.pack('!I', n)).digest()
-        if int.from_bytes(digest[:2], 'big') == target_prefix:
+        if int.from_bytes(digest[:2], 'big') == prefix16:
             return True, n
     return False, 0
 
@@ -52,9 +59,12 @@ class Worker:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(0.05)       # short, so loops can check timers
 
-        self.done = {}                   # task_id -> (found, value): dedup cache
+        self.done = OrderedDict()        # task_id -> (found, value): dedup cache
         self.pending = []                # dispatches that arrived while waiting for an ACK
+        # key=(task_id, attempt); value stores fragment count, parts, first-seen time.
+        self.fragment_buffers = {}
         self.stop = threading.Event()
+        self.send_lock = threading.Lock()
 
         # metrics
         self.idle_ms = 0.0
@@ -63,6 +73,7 @@ class Worker:
         self.duplicate_dispatches = 0
         self.retransmissions = 0
         self.gave_up = 0
+        self.fragmented_dispatches = 0   # dispatches that arrived in >1 fragment and were reassembled
 
         self.log_file = open(f"worker_{worker_id}_log.csv", "w", newline="")
         self.log = csv.writer(self.log_file)
@@ -76,21 +87,25 @@ class Worker:
             self.log.writerow([f"{time.time():.6f}", direction,
                                TYPE_NAMES.get(msg_type, msg_type),
                                task_id, attempt, size])
+            self.log_file.flush()
 
     def send(self, msg_type, task_id=0, attempt=0, payload=b'', flags=0):
         pkt = pack_packet(msg_type, self.wid, task_id, attempt,
                           now_ms16(), payload, flags)
-        self.sock.sendto(pkt, self.server)
+        with self.send_lock:
+            self.sock.sendto(pkt, self.server)
         self._log("SEND", msg_type, task_id, attempt, len(pkt))
 
     def recv(self):
         """Return one valid parsed packet, or None (timeout / corrupt / wrong version).
         Corrupted packets are dropped silently, exactly like a lost packet."""
         try:
-            data, _addr = self.sock.recvfrom(2048)
+            data, addr = self.sock.recvfrom(2048)
         except socket.timeout:
             return None
         except ConnectionResetError:     # Windows: ICMP 'port unreachable' noise
+            return None
+        if addr != self.server:
             return None
         pkt = unpack_packet(data)
         if pkt is None or pkt["version"] != VERSION:
@@ -101,16 +116,17 @@ class Worker:
     # ---------- protocol steps ----------
 
     def join(self):
-        """Send WORKER_JOIN until the server answers.
-        This server answers a join with a TASK_DISPATCH (the first task),
-        so we return that packet instead of throwing it away."""
+        """Send WORKER_JOIN until the server answers with a HEARTBEAT (or TASK_DISPATCH)."""
         while True:
             self.send(WORKER_JOIN)
             deadline = time.time() + 0.5
             while time.time() < deadline:
                 pkt = self.recv()
-                if pkt and pkt["msg_type"] == TASK_DISPATCH:
-                    return pkt
+                if pkt and pkt["msg_type"] in (HEARTBEAT, TASK_DISPATCH):
+                    self.wid = pkt["worker_id"]
+                    if pkt["msg_type"] == TASK_DISPATCH:
+                        self.pending.append(pkt)
+                    return
 
     def heartbeat_loop(self):
         while not self.stop.is_set():
@@ -131,14 +147,59 @@ class Worker:
                 pkt = self.recv()
                 if pkt is None:
                     continue
-                if pkt["msg_type"] == ACK_RESULT and pkt["task_id"] == task_id:
+                if (pkt["msg_type"] == ACK_RESULT
+                        and pkt["worker_id"] == self.wid
+                        and pkt["task_id"] == task_id
+                        and pkt["attempt"] == attempt):
                     return True
                 if pkt["msg_type"] == TASK_DISPATCH:
                     self.pending.append(pkt)     # handle after this result is done
             rto = min(rto * 2, MAX_RTO)
         return False
 
-    # ---------- main loop ----------
+    # ---------- fragmentation / main loop ----------
+
+    def reassemble_dispatch(self, pkt):
+        """Return a complete TASK_DISPATCH packet, or None until all fragments arrive.
+        Fragments may arrive out of order; duplicate fragments replace the same indexed part."""
+        if pkt["msg_type"] != TASK_DISPATCH:
+            return pkt
+        index, total = pkt["frag_index"], pkt["frag_total"]
+        if total == 1:
+            return pkt
+        if total > MAX_FRAGMENTS or index >= total:
+            return None
+
+        now = time.time()
+        # Bound memory by expiring incomplete messages.
+        for key, state in list(self.fragment_buffers.items()):
+            if now - state["created"] > FRAGMENT_TTL:
+                del self.fragment_buffers[key]
+
+        key = (pkt["task_id"], pkt["attempt"])
+        state = self.fragment_buffers.get(key)
+        if state is None:
+            state = {"total": total, "parts": {}, "created": now, "header": pkt}
+            self.fragment_buffers[key] = state
+        elif state["total"] != total:
+            del self.fragment_buffers[key]
+            return None
+
+        state["parts"][index] = pkt["payload"]
+        if len(state["parts"]) != total:
+            return None
+
+        try:
+            payload = b"".join(state["parts"][i] for i in range(total))
+        except KeyError:
+            return None
+        complete = dict(state["header"])
+        complete["payload"] = payload
+        complete["frag_index"] = 0
+        complete["frag_total"] = 1
+        del self.fragment_buffers[key]
+        self.fragmented_dispatches += 1
+        return complete
 
     def handle_dispatch(self, pkt):
         tid, att = pkt["task_id"], pkt["attempt"]
@@ -149,7 +210,10 @@ class Worker:
             found, value = self.done[tid]
         else:
             try:
-                start, end, prefix = unpack_dispatch_payload(pkt["payload"])
+                unpacked = unpack_dispatch_payload(pkt["payload"])
+                if unpacked is None:
+                    return
+                start, end, prefix = unpacked
             except struct.error:
                 return                              # malformed payload: ignore
             t0 = time.time()
@@ -157,13 +221,15 @@ class Worker:
             self.compute_ms += (time.time() - t0) * 1000
             self.tasks_computed += 1
             self.done[tid] = (found, value)
+            self.done.move_to_end(tid)
+            while len(self.done) > DONE_CACHE_LIMIT:
+                self.done.popitem(last=False)
 
         if not self.send_result(tid, att, found, value):
             self.gave_up += 1   # server will time out and reassign if needed
 
     def run(self):
-        first_task = self.join()
-        self.pending.append(first_task)      # the join reply is our first task
+        self.join()
         threading.Thread(target=self.heartbeat_loop, daemon=True).start()
 
         last_activity = time.time()
@@ -185,14 +251,20 @@ class Worker:
                 if pkt["msg_type"] != TASK_DISPATCH:
                     continue
 
+                pkt = self.reassemble_dispatch(pkt)
+                if pkt is None:
+                    continue
                 self.handle_dispatch(pkt)
                 idle_start = time.time()
         except KeyboardInterrupt:
             pass
         finally:
             self.stop.set()
-            self.summary()
-            self.log_file.close()
+            try:
+                self.sock.close()
+            finally:
+                self.summary()
+                self.log_file.close()
 
     def summary(self):
         print(f"[worker {self.wid}] tasks computed      : {self.tasks_computed}")
@@ -201,6 +273,15 @@ class Worker:
         print(f"[worker {self.wid}] gave up on          : {self.gave_up}")
         print(f"[worker {self.wid}] compute time (ms)   : {self.compute_ms:.1f}")
         print(f"[worker {self.wid}] idle time (ms)      : {self.idle_ms:.1f}")
+        print(f"[worker {self.wid}] fragmented dispatches: {self.fragmented_dispatches}")
+
+        with open(f"worker_{self.wid}_summary.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["worker_id", "tasks_computed", "duplicate_dispatches", "result_retransmits",
+                        "gave_up", "compute_ms", "idle_ms", "fragmented_dispatches"])
+            w.writerow([self.wid, self.tasks_computed, self.duplicate_dispatches, self.retransmissions,
+                        self.gave_up, round(self.compute_ms, 1), round(self.idle_ms, 1),
+                        self.fragmented_dispatches])
 
 
 if __name__ == "__main__":
