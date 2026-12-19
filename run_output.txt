@@ -1,0 +1,393 @@
+
+################ python3 baseline_test.py 2 ################
+
+=================================================================
+ RJDAP BASELINE TEST (run 1)
+=================================================================
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 31.13s | reassigned 0 | duplicates dropped 3 | corrupt 0 | worker retransmits 3 | gave up 0 | tasks computed 1000
+  fragments sent 0 | reassembled dispatches 0 | idle 121485 ms | compute 669 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  FAIL  Zero duplicate results (3 dropped)
+  PASS  Zero duplicate executions (workers computed 1000)
+>>> RUN FAILED <<<
+
+=================================================================
+ RJDAP BASELINE TEST (run 2)
+=================================================================
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 28.51s | reassigned 0 | duplicates dropped 0 | corrupt 0 | worker retransmits 0 | gave up 0 | tasks computed 1000
+  fragments sent 0 | reassembled dispatches 0 | idle 111269 ms | compute 654 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  Zero duplicate results (0 dropped)
+  PASS  Zero duplicate executions (workers computed 1000)
+>>> RUN PASSED <<<
+
+1/2 runs passed. Summary: /mnt/c/Users/janam/Downloads/network proj/results/baseline_20261219_163846_summary.csv
+!!! FAILED: python3 baseline_test.py 2
+
+################ python3 worker_crash_test.py 2 ################
+
+=================================================================
+ RJDAP WORKER CRASH TEST  (run 1)
+=================================================================
+[1/4] Starting server...
+[2/4] Starting 4 workers...
+[3/4] Waiting for Worker 1 to receive a task, then killing it...
+  -> Worker 1 hard-killed while holding a task.
+[4/4] Waiting for the server to finish all tasks...
+
+=================================================================
+ SERVER OUTPUT (last lines)
+=================================================================
+Task 999 done by worker 4 found: False value: 0
+Task 1000 done by worker 2 found: False value: 0
+All 1000 tasks completed
+total_completion_time: 28.22 s
+reassigned: 2 duplicates dropped: 0 corrupt packets: 0
+fragments_sent: 0
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  Worker 1 hard-killed mid-task
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  Tasks reassigned (count: 2)
+  PASS  Worker 1's tasks [1] finished by workers 2/3/4
+  Tasks completed per worker: {1: 0, 2: 334, 3: 333, 4: 333}
+>>> RUN PASSED <<<
+
+=================================================================
+ RJDAP WORKER CRASH TEST  (run 2)
+=================================================================
+[1/4] Starting server...
+[2/4] Starting 4 workers...
+[3/4] Waiting for Worker 1 to receive a task, then killing it...
+  -> Worker 1 hard-killed while holding a task.
+[4/4] Waiting for the server to finish all tasks...
+
+=================================================================
+ SERVER OUTPUT (last lines)
+=================================================================
+Task 999 done by worker 4 found: False value: 0
+Task 1000 done by worker 2 found: False value: 0
+All 1000 tasks completed
+total_completion_time: 27.65 s
+reassigned: 2 duplicates dropped: 0 corrupt packets: 0
+fragments_sent: 0
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  Worker 1 hard-killed mid-task
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  Tasks reassigned (count: 2)
+  PASS  Worker 1's tasks [1] finished by workers 2/3/4
+  Tasks completed per worker: {1: 0, 2: 334, 3: 333, 4: 333}
+>>> RUN PASSED <<<
+
+2/2 runs passed. Logs archived under results/
+
+################ python3 loss_test.py 2 ################
+
+=================================================================
+ RJDAP LOSS10 TEST (run 1)
+=================================================================
+  netem: tc qdisc add dev lo root netem loss 10%
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 45.77s | reassigned 119 | duplicates dropped 111 | corrupt 0 | worker retransmits 251 | gave up 0 | tasks computed 1015
+  fragments sent 0 | reassembled dispatches 0 | idle 138374 ms | compute 780 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  No task result counted twice
+  PASS  Duplicate suppression triggered (111 dropped)
+  PASS  Workers survived (no tracebacks)
+>>> RUN PASSED <<<
+
+=================================================================
+ RJDAP LOSS10 TEST (run 2)
+=================================================================
+  netem: tc qdisc add dev lo root netem loss 10%
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 39.10s | reassigned 128 | duplicates dropped 119 | corrupt 0 | worker retransmits 213 | gave up 0 | tasks computed 1009
+  fragments sent 0 | reassembled dispatches 0 | idle 136458 ms | compute 718 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  No task result counted twice
+  PASS  Duplicate suppression triggered (119 dropped)
+  PASS  Workers survived (no tracebacks)
+>>> RUN PASSED <<<
+
+2/2 runs passed. Summary: /mnt/c/Users/janam/Downloads/network proj/results/loss10_20261219_164112_summary.csv
+
+################ python3 test_delayed_ack.py 2 ################
+
+=================================================================
+ RJDAP DELAYED_ACK TEST (run 1)
+=================================================================
+  netem: tc qdisc add dev lo root handle 1: prio bands 3
+  netem: tc qdisc add dev lo parent 1:3 handle 30: netem delay 150ms
+  netem: tc filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff match ip sport 12000 0xffff flowid 1:3
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 49.64s | reassigned 0 | duplicates dropped 22 | corrupt 0 | worker retransmits 22 | gave up 0 | tasks computed 1000
+  fragments sent 0 | reassembled dispatches 0 | idle 194073 ms | compute 890 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  Workers did not crash (no tracebacks)
+  PASS  Workers exited on their own (no endless retransmission)
+  PASS  No worker gave up on a result (0 gave up)
+>>> RUN PASSED <<<
+
+=================================================================
+ RJDAP DELAYED_ACK TEST (run 2)
+=================================================================
+  netem: tc qdisc add dev lo root handle 1: prio bands 3
+  netem: tc qdisc add dev lo parent 1:3 handle 30: netem delay 150ms
+  netem: tc filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff match ip sport 12000 0xffff flowid 1:3
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 49.52s | reassigned 0 | duplicates dropped 27 | corrupt 0 | worker retransmits 27 | gave up 0 | tasks computed 1000
+  fragments sent 0 | reassembled dispatches 0 | idle 193705 ms | compute 854 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  Workers did not crash (no tracebacks)
+  PASS  Workers exited on their own (no endless retransmission)
+  PASS  No worker gave up on a result (0 gave up)
+>>> RUN PASSED <<<
+
+2/2 runs passed. Summary: /mnt/c/Users/janam/Downloads/network proj/results/delayed_ack_20261219_164258_summary.csv
+
+################ python3 test_fragmentation.py 1 ################
+
+=================================================================
+ RJDAP FRAG TEST (run 1)
+=================================================================
+[1/3] Starting server... (pad 1200 bytes)
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 32.09s | reassigned 0 | duplicates dropped 3 | corrupt 0 | worker retransmits 3 | gave up 0 | tasks computed 1000
+  fragments sent 3000 | reassembled dispatches 1000 | idle 125520 ms | compute 664 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  Server sent fragments (3000 >= 3000)
+  PASS  Workers reassembled fragmented dispatches (1000 >= 1000)
+  PASS  No task result counted twice
+  PASS  Workers survived (no tracebacks)
+>>> RUN PASSED <<<
+
+1/1 runs passed. Summary: /mnt/c/Users/janam/Downloads/network proj/results/frag_20261219_164456_summary.csv
+
+################ python3 test_loss_sweep.py 1 ################
+
+=================================================================
+ RJDAP SWEEP_LOSS0 TEST (run 1)
+=================================================================
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 28.94s | reassigned 0 | duplicates dropped 0 | corrupt 0 | worker retransmits 0 | gave up 0 | tasks computed 1000
+  fragments sent 0 | reassembled dispatches 0 | idle 113221 ms | compute 635 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  No task result counted twice
+  PASS  Workers survived (no tracebacks)
+>>> RUN PASSED <<<
+
+[sweep] loss 0% done -> /mnt/c/Users/janam/Downloads/network proj/results/sweep_loss0_20261219_164537_summary.csv
+
+=================================================================
+ RJDAP SWEEP_LOSS5 TEST (run 1)
+=================================================================
+  netem: tc qdisc add dev lo root netem loss 5%
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 29.11s | reassigned 52 | duplicates dropped 54 | corrupt 0 | worker retransmits 112 | gave up 0 | tasks computed 1000
+  fragments sent 0 | reassembled dispatches 0 | idle 113649 ms | compute 633 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  No task result counted twice
+  PASS  Workers survived (no tracebacks)
+>>> RUN PASSED <<<
+
+[sweep] loss 5% done -> /mnt/c/Users/janam/Downloads/network proj/results/sweep_loss5_20261219_164537_summary.csv
+
+=================================================================
+ RJDAP SWEEP_LOSS10 TEST (run 1)
+=================================================================
+  netem: tc qdisc add dev lo root netem loss 10%
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 46.07s | reassigned 112 | duplicates dropped 96 | corrupt 0 | worker retransmits 216 | gave up 0 | tasks computed 1008
+  fragments sent 0 | reassembled dispatches 0 | idle 119651 ms | compute 686 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  No task result counted twice
+  PASS  Workers survived (no tracebacks)
+>>> RUN PASSED <<<
+
+[sweep] loss 10% done -> /mnt/c/Users/janam/Downloads/network proj/results/sweep_loss10_20261219_164537_summary.csv
+
+=================================================================
+ RJDAP SWEEP_LOSS15 TEST (run 1)
+=================================================================
+  netem: tc qdisc add dev lo root netem loss 15%
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 127.16s | reassigned 228 | duplicates dropped 208 | corrupt 0 | worker retransmits 429 | gave up 1 | tasks computed 1006
+  fragments sent 0 | reassembled dispatches 0 | idle 169059 ms | compute 807 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  No task result counted twice
+  PASS  Workers survived (no tracebacks)
+>>> RUN PASSED <<<
+
+[sweep] loss 15% done -> /mnt/c/Users/janam/Downloads/network proj/results/sweep_loss15_20261219_164537_summary.csv
+
+=================================================================
+ RJDAP SWEEP_LOSS20 TEST (run 1)
+=================================================================
+  netem: tc qdisc add dev lo root netem loss 20%
+[1/3] Starting server...
+[2/3] Starting 4 workers...
+[3/3] Running the 1,000-task workload...
+
+=================================================================
+ RESULTS
+=================================================================
+  time 65.12s | reassigned 308 | duplicates dropped 272 | corrupt 0 | worker retransmits 561 | gave up 4 | tasks computed 1036
+  fragments sent 0 | reassembled dispatches 0 | idle 221936 ms | compute 783 ms
+
+=================================================================
+ ACCEPTANCE CRITERIA
+=================================================================
+  PASS  All 1000 tasks completed (unique ids)
+  PASS  No task result counted twice
+  PASS  Workers survived (no tracebacks)
+>>> RUN PASSED <<<
+
+[sweep] loss 20% done -> /mnt/c/Users/janam/Downloads/network proj/results/sweep_loss20_20261219_164537_summary.csv
+
+5/5 sweep runs passed.
+
+################ analysis ################
+
+scenario           runs pcaps   time_s (min/med/max)      reassigned (min/med/max)
+baseline              4     4    28.51/ 29.52/ 31.13          0/    0/    0
+worker_crash          4     4    27.65/ 28.53/ 29.11          2/    2/    3
+loss10                4     4    35.91/ 38.37/ 45.77        108/  116/  128
+delayed_ack           4     4    49.37/ 49.58/ 50.15          0/    0/    0
+frag                  2     2    32.09/ 32.71/ 33.34          0/    0/    0
+sweep_loss0           2     2    28.94/ 30.48/ 32.02          0/    0/    0
+sweep_loss5           2     2    29.11/ 30.13/ 31.15         51/   52/   52
+sweep_loss10          2     2    42.98/ 44.52/ 46.07        112/  122/  131
+sweep_loss15          2     2    63.96/ 95.56/127.16        185/  206/  228
+sweep_loss20          2     2    65.12/ 90.25/115.38        280/  294/  308
+
+Plots saved in /mnt/c/Users/janam/Downloads/network proj/analysis/
+
+pcaps saved per scenario (need >= 2 each):
+      4 baseline
+      4 delayed_ack
+      2 frag
+      4 loss10
+      2 sweep_loss0
+      2 sweep_loss10
+      2 sweep_loss15
+      2 sweep_loss20
+      2 sweep_loss5
+      4 worker_crash
+
+Scenarios failed: 1

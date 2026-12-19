@@ -14,6 +14,7 @@ from collections import OrderedDict
 
 from protocol import (
     VERSION, WORKER_JOIN, HEARTBEAT, TASK_DISPATCH, TASK_RESULT, ACK_RESULT,
+    FLAG_RETRANSMISSION,
     pack_packet, unpack_packet,
     unpack_dispatch_payload, pack_result_payload,
 )
@@ -22,27 +23,27 @@ TYPE_NAMES = {WORKER_JOIN: "JOIN", HEARTBEAT: "HEARTBEAT",
               TASK_DISPATCH: "DISPATCH", TASK_RESULT: "RESULT",
               ACK_RESULT: "ACK"}
 
-HEARTBEAT_INTERVAL = 0.8    # seconds between heartbeats (below the server's 1.0 s suspect threshold)
-INITIAL_RTO = 0.3           # first wait for an ACK (seconds); tolerates up to 150 ms delay
-MAX_RTO = 2.0               # backoff ceiling
-MAX_TRIES = 6               # retransmit cap -> never retransmit forever
-MAX_FRAGMENTS = 64          # defensive limit for a fragmented dispatch
-FRAGMENT_TTL = 10.0         # discard incomplete payloads after 10 seconds
-DONE_CACHE_LIMIT = 10000    # enough for the required 1,000-task run
+HEARTBEAT_INTERVAL = 0.8    # seconds between heartbeats
+INITIAL_RTO = 0.3           # RTO before any RTT sample exists
+MIN_RTO = 0.2               # [NEW] lower clamp for the adaptive RTO
+MAX_RTO = 2.0               # backoff / adaptive ceiling
+MAX_TRIES = 6               # transmissions per result before giving up
+MAX_FRAGMENTS = 64
+FRAGMENT_TTL = 10.0
+DONE_CACHE_LIMIT = 10000
+RTT_ALPHA = 1 / 8           # [NEW] RFC 6298 smoothing constants
+RTT_BETA = 1 / 4
 
 
 def now_ms16():
-    """Current time in milliseconds, wrapped to 16 bits (header field)."""
     return int(time.time() * 1000) & 0xFFFF
 
 
 def compute(range_start, range_end, target_prefix):
-    """Find the first n in [start, end) whose SHA-256 starts with the
-    16-bit target prefix. Returns (found, value)."""
+    """First n in [start, end) whose SHA-256 starts with the 16-bit target prefix."""
     if isinstance(target_prefix, bytes):
         target_prefix = int.from_bytes(target_prefix, 'big')
     prefix16 = target_prefix & 0xFFFF
-
     for n in range(range_start, range_end):
         digest = hashlib.sha256(struct.pack('!I', n)).digest()
         if int.from_bytes(digest[:2], 'big') == prefix16:
@@ -57,23 +58,26 @@ class Worker:
         self.quit_after = quit_after
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.settimeout(0.05)       # short, so loops can check timers
+        self.sock.settimeout(0.05)
 
-        self.done = OrderedDict()        # task_id -> (found, value): dedup cache
-        self.pending = []                # dispatches that arrived while waiting for an ACK
-        # key=(task_id, attempt); value stores fragment count, parts, first-seen time.
+        self.done = OrderedDict()        # task_id -> (found, value)
+        self.pending = []                # dispatches received during join()
         self.fragment_buffers = {}
+        # [NEW] results waiting for an ACK: (task_id, attempt) -> retransmit state.
+        # Handled inside the main loop, so the worker never blocks while waiting.
+        self.unacked = {}
+        self.srtt = None                 # [NEW] smoothed RTT (seconds)
+        self.rttvar = None
         self.stop = threading.Event()
         self.send_lock = threading.Lock()
 
-        # metrics
         self.idle_ms = 0.0
         self.compute_ms = 0.0
         self.tasks_computed = 0
         self.duplicate_dispatches = 0
         self.retransmissions = 0
         self.gave_up = 0
-        self.fragmented_dispatches = 0   # dispatches that arrived in >1 fragment and were reassembled
+        self.fragmented_dispatches = 0   # dispatches reassembled from >1 fragment
 
         self.log_file = open(f"worker_{worker_id}_log.csv", "w", newline="")
         self.log = csv.writer(self.log_file)
@@ -97,13 +101,11 @@ class Worker:
         self._log("SEND", msg_type, task_id, attempt, len(pkt))
 
     def recv(self):
-        """Return one valid parsed packet, or None (timeout / corrupt / wrong version).
-        Corrupted packets are dropped silently, exactly like a lost packet."""
         try:
             data, addr = self.sock.recvfrom(2048)
         except socket.timeout:
             return None
-        except ConnectionResetError:     # Windows: ICMP 'port unreachable' noise
+        except ConnectionResetError:
             return None
         if addr != self.server:
             return None
@@ -116,7 +118,6 @@ class Worker:
     # ---------- protocol steps ----------
 
     def join(self):
-        """Send WORKER_JOIN until the server answers with a HEARTBEAT (or TASK_DISPATCH)."""
         while True:
             self.send(WORKER_JOIN)
             deadline = time.time() + 0.5
@@ -133,35 +134,62 @@ class Worker:
             self.send(HEARTBEAT)
             self.stop.wait(HEARTBEAT_INTERVAL)
 
-    def send_result(self, task_id, attempt, found, value):
-        """Send TASK_RESULT and wait for ACK_RESULT with retransmit + backoff.
-        Returns True if acked, False if we gave up."""
-        payload = pack_result_payload(found, value)
-        rto = INITIAL_RTO
-        for i in range(MAX_TRIES):
-            if i > 0:
+    # ---------- [NEW] adaptive RTO (RFC 6298 style) ----------
+
+    def update_rtt(self, echoed_ts):
+        """ACK_RESULT echoes the timestamp of the TASK_RESULT it answers."""
+        sample_ms = (now_ms16() - echoed_ts) & 0xFFFF
+        if sample_ms > 5000:             # wrapped / stale: ignore
+            return
+        r = sample_ms / 1000.0
+        if self.srtt is None:
+            self.srtt, self.rttvar = r, r / 2
+        else:
+            self.rttvar = (1 - RTT_BETA) * self.rttvar + RTT_BETA * abs(self.srtt - r)
+            self.srtt = (1 - RTT_ALPHA) * self.srtt + RTT_ALPHA * r
+
+    def current_rto(self):
+        if self.srtt is None:
+            return INITIAL_RTO
+        return min(max(self.srtt + 4 * self.rttvar, MIN_RTO), MAX_RTO)
+
+    # ---------- [NEW] non-blocking result delivery ----------
+
+    def queue_result(self, task_id, attempt, found, value):
+        self.unacked[(task_id, attempt)] = {
+            "payload": pack_result_payload(found, value),
+            "tries": 0, "rto": self.current_rto(), "next": 0.0,
+        }
+        self.service_unacked()           # sends the first copy immediately
+
+    def service_unacked(self):
+        now = time.time()
+        for key, e in list(self.unacked.items()):
+            if now < e["next"]:
+                continue
+            if e["tries"] >= MAX_TRIES:
+                self.gave_up += 1        # server will time out and reassign
+                del self.unacked[key]
+                continue
+            flags = 0
+            if e["tries"] > 0:
                 self.retransmissions += 1
-            self.send(TASK_RESULT, task_id, attempt, payload)
-            deadline = time.time() + rto
-            while time.time() < deadline:
-                pkt = self.recv()
-                if pkt is None:
-                    continue
-                if (pkt["msg_type"] == ACK_RESULT
-                        and pkt["worker_id"] == self.wid
-                        and pkt["task_id"] == task_id
-                        and pkt["attempt"] == attempt):
-                    return True
-                if pkt["msg_type"] == TASK_DISPATCH:
-                    self.pending.append(pkt)     # handle after this result is done
-            rto = min(rto * 2, MAX_RTO)
-        return False
+                flags = FLAG_RETRANSMISSION
+            self.send(TASK_RESULT, key[0], key[1], e["payload"], flags)
+            e["tries"] += 1
+            e["next"] = now + e["rto"]
+            e["rto"] = min(e["rto"] * 2, MAX_RTO)      # exponential backoff
+
+    def handle_ack(self, pkt):
+        if pkt["worker_id"] != self.wid:
+            return
+        e = self.unacked.pop((pkt["task_id"], pkt["attempt"]), None)
+        if e is not None:
+            self.update_rtt(pkt["timestamp"])
 
     # ---------- fragmentation / main loop ----------
 
     def reassemble_dispatch(self, pkt):
-        """Return a complete TASK_DISPATCH packet, or None until all fragments arrive.
-        Fragments may arrive out of order; duplicate fragments replace the same indexed part."""
         if pkt["msg_type"] != TASK_DISPATCH:
             return pkt
         index, total = pkt["frag_index"], pkt["frag_total"]
@@ -171,7 +199,6 @@ class Worker:
             return None
 
         now = time.time()
-        # Bound memory by expiring incomplete messages.
         for key, state in list(self.fragment_buffers.items()):
             if now - state["created"] > FRAGMENT_TTL:
                 del self.fragment_buffers[key]
@@ -205,8 +232,7 @@ class Worker:
         tid, att = pkt["task_id"], pkt["attempt"]
 
         if tid in self.done:
-            # Server resent a task we already finished: do NOT recompute.
-            self.duplicate_dispatches += 1
+            self.duplicate_dispatches += 1       # already computed: do NOT recompute
             found, value = self.done[tid]
         else:
             try:
@@ -215,7 +241,7 @@ class Worker:
                     return
                 start, end, prefix = unpacked
             except struct.error:
-                return                              # malformed payload: ignore
+                return
             t0 = time.time()
             found, value = compute(start, end, prefix)
             self.compute_ms += (time.time() - t0) * 1000
@@ -225,8 +251,7 @@ class Worker:
             while len(self.done) > DONE_CACHE_LIMIT:
                 self.done.popitem(last=False)
 
-        if not self.send_result(tid, att, found, value):
-            self.gave_up += 1   # server will time out and reassign if needed
+        self.queue_result(tid, att, found, value)   # [CHANGED] no blocking wait
 
     def run(self):
         self.join()
@@ -240,21 +265,27 @@ class Worker:
                     pkt = self.pending.pop(0)
                 else:
                     pkt = self.recv()
-                    if pkt is None:
-                        if time.time() - last_activity > self.quit_after:
-                            break                   # server went quiet: all done
-                        continue
-                    if pkt["msg_type"] == TASK_DISPATCH:
-                        self.idle_ms += (time.time() - idle_start) * 1000
+
+                self.service_unacked()           # [NEW] retransmit timers run every loop
+
+                if pkt is None:
+                    # do not quit while results are still waiting for an ACK
+                    if not self.unacked and time.time() - last_activity > self.quit_after:
+                        break
+                    continue
 
                 last_activity = time.time()
+
+                if pkt["msg_type"] == ACK_RESULT:
+                    self.handle_ack(pkt)
+                    continue
                 if pkt["msg_type"] != TASK_DISPATCH:
                     continue
 
+                self.idle_ms += (time.time() - idle_start) * 1000
                 pkt = self.reassemble_dispatch(pkt)
-                if pkt is None:
-                    continue
-                self.handle_dispatch(pkt)
+                if pkt is not None:
+                    self.handle_dispatch(pkt)
                 idle_start = time.time()
         except KeyboardInterrupt:
             pass
@@ -274,6 +305,8 @@ class Worker:
         print(f"[worker {self.wid}] compute time (ms)   : {self.compute_ms:.1f}")
         print(f"[worker {self.wid}] idle time (ms)      : {self.idle_ms:.1f}")
         print(f"[worker {self.wid}] fragmented dispatches: {self.fragmented_dispatches}")
+        if self.srtt is not None:
+            print(f"[worker {self.wid}] SRTT / RTO (ms)     : {self.srtt*1000:.1f} / {self.current_rto()*1000:.1f}")
 
         with open(f"worker_{self.wid}_summary.csv", "w", newline="") as f:
             w = csv.writer(f)

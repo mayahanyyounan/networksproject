@@ -23,6 +23,7 @@ TIMEOUT = 0.35        # seconds to wait for a result before reassigning the task
 DEAD_AFTER = 3.0      # seconds of silence before a worker is considered crashed
 SUSPECT_AFTER = 1.0   # silence (>1 missed heartbeat) after which we stop giving a worker NEW tasks
 MAX_PACKET = protocol.MAX_PACKET  # project limit on a task packet (header + payload) = 512
+MAX_WIRE_ATTEMPT = 255            # the header's attempt field is one byte
 
 worker = {}      # worker id -> {"addr", "last_seen", "busy"}
 addrToId = {}    # network address -> worker id
@@ -34,6 +35,7 @@ attempts = {}      # taskid -> number of dispatches
 lastWorker = {}    # taskid -> worker it was last dispatched to (a retry avoids that worker)
 completedTasks = set()
 completedBy = {}   # taskid -> (worker id, seconds since start)
+results = {}       # taskid -> (found, value)   [aggregation]
 
 startTime = None
 workloadStarted = False
@@ -62,8 +64,11 @@ def is_usable(wid):  # alive AND recently heard from: safe to hand new work to
     return time.time() - worker[wid]["last_seen"] < SUSPECT_AFTER
 
 
-def send(msg_type, workerid, taskid, attempt, payload=b''):
-    message = protocol.pack_packet(msg_type, workerid, taskid, attempt, now_ms(), payload)
+# flags: FLAG_RETRANSMISSION / FLAG_DUPLICATE_RESULT make retries visible in Wireshark.
+# ts: ACK_RESULT echoes the worker's own timestamp so the worker can measure RTT.
+def send(msg_type, workerid, taskid, attempt, payload=b'', flags=0, ts=None):
+    message = protocol.pack_packet(msg_type, workerid, taskid, attempt,
+                                   now_ms() if ts is None else ts, payload, flags)
     if len(message) > MAX_PACKET:  # enforce the <= 512 byte project limit
         raise ValueError("packet of %d bytes exceeds %d byte limit" % (len(message), MAX_PACKET))
     serverSocket.sendto(message, worker[workerid]["addr"])
@@ -72,6 +77,8 @@ def send(msg_type, workerid, taskid, attempt, payload=b''):
 
 def send_task(taskid, workerid):
     attempts[taskid] = attempts.get(taskid, 0) + 1
+    wire_attempt = min(attempts[taskid], MAX_WIRE_ATTEMPT)
+    flags = protocol.FLAG_RETRANSMISSION if attempts[taskid] > 1 else protocol.FLAG_NONE
     lastWorker[taskid] = workerid
     start = taskid * 500
     payload = protocol.pack_dispatch_payload(start, start + 500, 25) + bytes(PAD_BYTES)
@@ -79,15 +86,15 @@ def send_task(taskid, workerid):
     if len(payload) > protocol.MAX_PAYLOAD:
         # Too big for one packet: split into fragments, send and log each one.
         packets = protocol.pack_fragmented_packets(
-            protocol.TASK_DISPATCH, workerid, taskid, attempts[taskid], payload)
+            protocol.TASK_DISPATCH, workerid, taskid, wire_attempt, payload, flags)
         for pkt in packets:
             if len(pkt) > MAX_PACKET:
                 raise ValueError("fragment of %d bytes exceeds %d byte limit" % (len(pkt), MAX_PACKET))
             serverSocket.sendto(pkt, worker[workerid]["addr"])
-            log("send", protocol.TASK_DISPATCH, workerid, taskid, attempts[taskid])
+            log("send", protocol.TASK_DISPATCH, workerid, taskid, wire_attempt)
             stats["fragments_sent"] += 1
     else:
-        send(protocol.TASK_DISPATCH, workerid, taskid, attempts[taskid], payload)
+        send(protocol.TASK_DISPATCH, workerid, taskid, wire_attempt, payload, flags)
 
     pending[taskid] = {"worker": workerid, "sent": time.time()}
     worker[workerid]["busy"] = taskid
@@ -124,6 +131,15 @@ def assign_idle():
 
 
 def check_timeouts():
+    # FIX: a worker is only really busy if pending[] says this worker holds that task.
+    # Without this, a late result for a reassigned task pops the *other* worker's
+    # pending entry and leaves that worker "busy" forever (deadlock under heavy loss).
+    # The string "DEAD" is skipped on purpose.
+    for wid, w in worker.items():
+        b = w["busy"]
+        if isinstance(b, int) and (b not in pending or pending[b]["worker"] != wid):
+            w["busy"] = None
+
     for taskid, p in list(pending.items()):
         old = p["worker"]
         if time.time() - p["sent"] > TIMEOUT or not is_alive(old):
@@ -167,6 +183,8 @@ while not workloadStarted or len(completedTasks) < TOTAL:
             if workerid in worker:
                 worker[workerid]["addr"] = workerAddress
                 worker[workerid]["last_seen"] = time.time()
+                if worker[workerid]["busy"] == "DEAD":   # a returning worker is usable again
+                    worker[workerid]["busy"] = None
             else:
                 worker[workerid] = {"addr": workerAddress, "last_seen": time.time(), "busy": None}
             print("Worker registered:", workerid)
@@ -184,10 +202,14 @@ while not workloadStarted or len(completedTasks) < TOTAL:
 
             elif packet["msg_type"] == protocol.TASK_RESULT:
                 taskid = packet["task_id"]
-                # always ACK, even duplicates, since our earlier ACK may have been lost
-                send(protocol.ACK_RESULT, workerid, taskid, packet["attempt"])
+                is_dup = taskid in completedTasks
+                # always ACK, even duplicates, since our earlier ACK may have been lost;
+                # echo the worker's timestamp (RTT measurement) and flag duplicates
+                send(protocol.ACK_RESULT, workerid, taskid, packet["attempt"],
+                     flags=protocol.FLAG_DUPLICATE_RESULT if is_dup else protocol.FLAG_NONE,
+                     ts=packet["timestamp"])
 
-                if taskid in completedTasks:
+                if is_dup:
                     stats["dup_dropped"] += 1
                 else:
                     completedTasks.add(taskid)
@@ -199,6 +221,7 @@ while not workloadStarted or len(completedTasks) < TOTAL:
                     res = protocol.unpack_result_payload(packet["payload"])
                     if res:
                         found, value = res
+                        results[taskid] = (found, value)
                         print("Task", taskid, "done by worker", workerid, "found:", found, "value:", value)
 
                 if worker[workerid]["busy"] == taskid:
@@ -221,7 +244,8 @@ while time.time() < grace_end:
         data, addr = serverSocket.recvfrom(2048)
         pkt = protocol.unpack_packet(data)
         if pkt and pkt["msg_type"] == protocol.TASK_RESULT and pkt["worker_id"] in worker:
-            send(protocol.ACK_RESULT, pkt["worker_id"], pkt["task_id"], pkt["attempt"])
+            send(protocol.ACK_RESULT, pkt["worker_id"], pkt["task_id"], pkt["attempt"],
+                 flags=protocol.FLAG_DUPLICATE_RESULT, ts=pkt["timestamp"])
             stats["dup_dropped"] += 1
     except (timeout, ConnectionResetError):
         pass
@@ -236,11 +260,12 @@ with open("server_summary.csv", "a") as f:
                                            stats["reassigned"], stats["dup_dropped"],
                                            stats["corrupt"], stats["fragments_sent"]))
 
-# ---- per-task distribution CSV ----
+# ---- per-task distribution + aggregated results CSV (new columns appended at the end) ----
 with open("server_tasks.csv", "w") as f:
-    f.write("task_id,attempts,completed_by_worker,completed_at_s\n")
+    f.write("task_id,attempts,completed_by_worker,completed_at_s,found,value\n")
     for tid in sorted(completedBy):
         wid, t = completedBy[tid]
-        f.write("%d,%d,%d,%.3f\n" % (tid, attempts.get(tid, 1), wid, t))
+        found, value = results.get(tid, (False, 0))
+        f.write("%d,%d,%d,%.3f,%d,%d\n" % (tid, attempts.get(tid, 1), wid, t, 1 if found else 0, value))
 
 logFile.close()
