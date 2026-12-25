@@ -266,7 +266,12 @@ class Worker:
                 else:
                     pkt = self.recv()
 
-                self.service_unacked()           # [NEW] retransmit timers run every loop
+                if pkt is not None and pkt["msg_type"] == ACK_RESULT:
+                    last_activity = time.time()
+                    self.handle_ack(pkt)
+                    continue
+
+                self.service_unacked()
 
                 if pkt is None:
                     # do not quit while results are still waiting for an ACK
@@ -275,10 +280,6 @@ class Worker:
                     continue
 
                 last_activity = time.time()
-
-                if pkt["msg_type"] == ACK_RESULT:
-                    self.handle_ack(pkt)
-                    continue
                 if pkt["msg_type"] != TASK_DISPATCH:
                     continue
 
