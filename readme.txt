@@ -1,197 +1,261 @@
-# RJDAP_FLEET
-## Reliable Job Dispatch & Aggregation Protocol (Distributed Fleet Defense)
-
-
+RJDAP_FLEET
+===========
+Reliable Job Dispatch & Aggregation Protocol (Distributed Fleet Defense)
+------------------------------------------------------------------------
+ 
 Demo videos (access: "anyone with the link can view"):
-- Phase 1 demo: https://drive.google.com/file/d/1G-AD2a-4aosKT6-YLWkZu9ea5ASJ9Vty/view?usp=drive_link
-- Phase 3 final demo (<= 10 min): 
+- Phase 1 demo:
+  https://drive.google.com/file/d/1G-AD2a-4aosKT6-YLWkZu9ea5ASJ9Vty/view?usp=drive_link
+- Phase 3 final demo (<= 10 min): [ADD LINK]
+ 
+1. PROJECT OVERVIEW
+ 
+RJDAP_FLEET is a custom application-layer protocol over UDP that distributes stateless
+compute tasks from a central Command Hub (server) to a pool of worker nodes. Each result
+is counted exactly once despite loss, delay, duplication and worker crashes. A task may
+still be computed more than once if it is reassigned.
+ 
+The workload is a SHA-256 search. Task N covers the range [N*500, N*500+500) with the
+16-bit target prefix 0x0019. The worker returns the first n in the range whose SHA-256 (of
+n as 4 big-endian bytes) starts with that prefix, or "not found".
+ 
+2. PROJECT FILES
 
----
-
-## 1. Project Overview
-
-RJDAP_FLEET is a custom application-layer protocol over UDP that distributes stateless compute tasks from a central Command Hub (server) to a pool of worker nodes, with exactly-once result accounting despite loss, delay, duplication and worker crashes.
-
-The workload is a SHA-256 search: each task gives a worker a numeric range [start, end) and a 16-bit target prefix. The worker returns the first n whose SHA-256 (of the 4-byte big-endian n) starts with that prefix, or "not found".
-
-## 2. Project Files
-
-| File | Purpose |
-|---|---|
-| `protocol.py` | Header layout, message types, CRC32 checksum, payload encode/decode, fragmentation helpers |
-| `server.py` | Command Hub: registration, task queue, dispatch, timeouts, reassignment, duplicate suppression, CSV output |
-| `worker.py` | Compute node: join, heartbeat thread, compute, result retransmission with backoff, fragment reassembly, dedup cache |
-| `harness.py` | Shared test engine: netem setup/teardown, tcpdump capture, process launching, acceptance checks, archiving, summary CSV |
-| `baseline_test.py` | Baseline scenario (no impairment) |
-| `worker_crash_test.py` | Worker Crash scenario |
-| `loss_test.py` | Severe Loss scenario (`loss 10%`) |
-| ` test_delayed_ack.py` | Delayed ACKs scenario (`delay 150ms` on server outbound) |
-| `run_experiments.sh` | Runs every scenario N times |
-| `analyze.py` | Rebuilds all plots from the CSVs |
-
-## 3. Protocol Design
-
-**Name / version:** RJDAP_FLEET v1 | **Transport:** UDP only | **Max packet payload:** 512 bytes | **Header:** 20 bytes
-
-### 3.1 Header (network byte order, `struct` format `!BBHIBBBIIB`)
-
-| Offset | Field | Size | Description |
-|---|---|---|---|
-| 0 | Version | 1 B | Protocol version (1) |
-| 1 | MsgType | 1 B | 1 JOIN, 2 HEARTBEAT, 3 DISPATCH, 4 RESULT, 5 ACK |
-| 2 | Worker_ID | 2 B | Worker identity (0-65535) |
-| 4 | Task_ID | 4 B | Task identity |
-| 8 | Attempt_Num | 1 B | Dispatch attempt (0-255); echoed in the ACK |
-| 9 | Frag_Index | 1 B | Fragment index |
-| 10 | Frag_Total | 1 B | Total fragments (1 = unfragmented) |
-| 11 | Payload_Checksum | 4 B | CRC32 over header (checksum field zeroed) + payload |
-| 15 | Timestamp | 4 B | Sender time in ms, low 32 bits |
-| 19 | Flags | 1 B | RETRANSMISSION 0x01, DUPLICATE_RESULT 0x02, WORKER_BUSY 0x04, JOIN_ACCEPTED 0x08 |
-
-Payloads: DISPATCH = `!II4s` (range_start, range_end, target_prefix) = 12 B; RESULT = `!BI` (found, value) = 5 B. A typical dispatch packet is 32 B and a result packet is 25 B.
-
-### 3.2 Message flow
-
-1. Worker sends `WORKER_JOIN` (repeated every 0.5 s until answered). The Hub registers it and replies with `HEARTBEAT`, which carries the assigned Worker_ID.
-2. Workers send `HEARTBEAT` periodically (every 0.8 s) from a separate thread.
-3. When 4 workers are alive, the Hub starts the queue and sends `TASK_DISPATCH` to each idle worker.
-4. The worker computes and sends `TASK_RESULT`; the Hub replies `ACK_RESULT` (task + attempt echoed).
-5. If the ACK does not arrive, the worker retransmits the same result with exponential backoff.
-6. If no result arrives within the Hub's timeout, the task is re-queued and sent to a different worker.
-
-### 3.3 Reliability and timeouts
-
-| Mechanism | Value | Where |
-|---|---|---|
-| Task timeout (reassignment) | 0.35 s, static | `server.py` `TIMEOUT` |
-| Worker "suspect" threshold (no new tasks) | 1.0 s of silence | `SUSPECT_AFTER` |
-| Worker "dead" threshold (tasks reassigned) | 3.0 s of silence | `DEAD_AFTER` |
-| Result RTO | initial 0.3 s, doubles per retry, cap 2.0 s: `RTO_n = min(2 * RTO_(n-1), 2.0)` | `worker.py` |
-| Max result retransmissions | 6 tries, then give up (Hub reassigns) | `MAX_TRIES` |
-| Fragment reassembly TTL | 10 s, max 64 fragments | `worker.py` |
-
-Duplicate suppression state machine (server, per task):
-`QUEUED -> PENDING (dispatched) -> COMPLETED`.
-- A `TASK_RESULT` for a task already in `COMPLETED` is ACKed again (the earlier ACK may have been lost) but not counted: `duplicate_results_dropped++`.
-- A late result for a task that was reassigned and is back in the queue moves it to `COMPLETED` and removes it from the queue.
-- Worker side: a `done` cache (task_id -> result) lets a worker answer a re-dispatched task without recomputing it.
-
-### 3.4 Original mechanisms (originality requirement)
-
-1. **Two-tier worker health (suspect / dead):** a worker silent for 1 s stops receiving new tasks; at 3 s its pending tasks are reassigned. This avoids feeding tasks to a crashed worker.
-2. **Retry avoids the previous worker:** a re-queued task is not given back to the worker it timed out on (unless it is the only usable worker), so reassignment is a true second-worker reassignment.
-3. **Always-ACK exactly-once accounting:** every result is ACKed, including duplicates, while it is counted only once. Attempt number is echoed in the ACK so late ACKs are matched to the right transmission.
-4. **Attempt-bound CRC32 + fragment fields in the header:** the checksum covers the whole header, so a corrupted packet is dropped exactly like a lost one.
-
-### 3.5 Differences from known protocols
-
-[TODO: 3-4 sentences for the Mini-RFC justification section, for example: unlike TCP there is no byte stream or connection, reliability is per-task; unlike CoAP confirmable messages, ACKs are task+attempt scoped and the server performs reassignment.]
-
-## 4. Requirements and Environment
-
-- Python 3 (standard library only, no third-party networking libraries).
-- Tested on: [TODO: OS, Python version, e.g. Ubuntu 22.04 on WSL2, Python 3.x].
-- netem tests need Linux (or WSL2), root, `tc` (`sudo apt install iproute2`) and optionally `tcpdump` for pcap capture.
-- Matplotlib for plots: [TODO: confirm].
-
-## 5. How to Run
-
-### 5.1 Manual run (any OS)
-
-```
-python server.py 12000
-python worker.py 127.0.0.1 12000 1 5
-python worker.py 127.0.0.1 12000 2 5
-python worker.py 127.0.0.1 12000 3 5
-python worker.py 127.0.0.1 12000 4 5
-```
-Arguments of `worker.py`: `<server_ip> <server_port> <worker_id> [quit_after_seconds]`.
-
-### 5.2 Automated scenarios (Linux / WSL2)
-
-Each script starts the server and 4 workers, runs 1,000 tasks, checks the acceptance criteria, and archives the logs. The optional number is how many repeated runs to do (we use 5).
-
-```
-python baseline_test.py 5              # no impairment, no root needed
-sudo python3 test_loss.py 5            # loss 10%
-sudo python3 test_crash.py 5           # [TODO confirm name] kill worker 1 mid-run
-sudo python3 test_delay.py 5           # [TODO confirm name] delay 150ms on server outbound
-./run_experiments.sh                   # [TODO confirm] all scenarios
-```
-Root is required for netem and for pcap capture. Without root, baseline still runs but no pcap is captured.
-
-### 5.3 Exact netem commands
-
-```
-# Severe loss
-sudo tc qdisc add dev lo root netem loss 10%
-# Delayed ACKs (server outbound)   [TODO: paste the exact commands from test_delay.py]
-# Remove
-sudo tc qdisc del dev lo root
-```
-`harness.py` applies and removes these automatically (it clears any leftover qdisc before and after every run). Worker crash is done by [TODO: describe how, e.g. `kill()` on worker 1 after X seconds].
-
-## 6. Test Scenarios and Acceptance Criteria
-
-| Scenario | Impairment | Acceptance criteria |
-|---|---|---|
-| Baseline (LAN) | none | 1,000 tasks complete; zero duplicate executions/results dropped; workers compute exactly 1,000 tasks |
-| Worker Crash | Hard kill worker 1 during execution | Server detects timeout, reassigns to workers 2/3/4; 100% of tasks complete |
-| Severe Loss | `loss 10%` | Duplicate suppression triggers; no result counted twice; all tasks complete |
-| Delayed ACKs | `delay 150ms` on server outbound | Workers handle delayed ACKs without crashing or retransmitting forever (capped at 6 tries) |
-
-The exact pass/fail checks are in each test script and are printed as PASS/FAIL per criterion.
-
-## 7. Metrics Collected
-
-| Metric | Source |
-|---|---|
-| `total_completion_time` | `server_summary.csv` (`total_completion_time_s`) |
-| `reassigned_task_count` | `server_summary.csv` |
-| `duplicate_results_dropped` | `server_summary.csv` |
-| `worker_idle_time_ms` | printed in each worker's summary (`_run_worker<N>.txt`); [TODO: confirm it is exported to CSV] |
-| Extra: worker result retransmits, tasks given up, tasks computed, corrupt packets | per-run summary CSV |
-
-## 8. Output Files and Reproducibility
-
-Every run is archived in `results/<scenario>_<timestamp>_run<k>/` containing:
-- `server_log.csv`: every packet sent/received by the Hub (timestamp, direction, type, worker, task, attempt)
-- `worker_<id>_log.csv`: same for each worker
-- `server_summary.csv`, `server_tasks.csv`: per-run totals and per-task distribution (attempts, completing worker, completion time)
-- `_run_capture.pcap`: tcpdump capture of UDP port 12000 (at least two runs per scenario are kept for the report)
-- `_run_server.txt`, `_run_worker<N>.txt`: console output
-
-Per scenario, `results/<scenario>_<timestamp>_summary.csv` has one row per run. Each measurement is repeated 5 times; the report gives min / median / max.
-
-To regenerate plots: `python plot_results.py` [TODO: confirm name/args]. Plots produced: []
-
-Determinism: ]
-
-## 9. Results Summary (median [min - max] over 5 runs)
-
-| Scenario | Completion time (s) | Reassigned | Duplicates dropped | Worker retransmits | Result |
-|---|---|---|---|---|---|
-| Baseline | [TODO] | [TODO] | [TODO] | [TODO] | [TODO] |
-| Worker Crash | [TODO] | [TODO] | [TODO] | [TODO] | [TODO] |
-| Loss 10% | [TODO] | [TODO] | [TODO] | [TODO] | [TODO] |
-| Delay 150ms | [TODO] | [TODO] | [TODO] | [TODO] | [TODO] |
-
-Variance explanation: [TODO, 2-3 sentences once the numbers are in].
-
-## 10. Limitations and Future Work
-
-- Timeouts are static (0.35 s task timeout, fixed worker RTO backoff). An adaptive RTO (`SRTT + 4*RTTVAR`) would tune itself under delay.
-- The Hub is single-threaded and keeps all state in memory; a Hub crash loses the queue.
-- Dispatch payloads are 12 B, so the fragmentation/reassembly path is implemented and handled by workers but not exercised by the current workload. [TODO: say if you tested it separately]
-- Results are not verified by the Hub (a worker could return a wrong value; the CRC only catches corruption in transit).
-- No authentication or encryption: any host can send `WORKER_JOIN`.
-- The timestamp field is 32-bit ms (wraps about every 49 days) and is informational only; workers send it truncated to 16 bits.
-- All experiments run on the loopback interface, so results do not reflect real multi-host networks.
-- Each task is short (500 hashes), so compute time is tiny compared with network timeouts, and completion time under loss is dominated by timeout waits.
-
-## 11. References
-
-- RFC 768 (UDP)
-- Python `socket`, `struct`, `binascii`, `hashlib` standard library documentation
-- Linux `tc-netem(8)`
-- [TODO: any other papers/RFCs cited in the Mini-RFC]
+File                   Purpose
+---------------------  ---------------------------------------------------------------------------
+protocol.py            Header layout, message types, CRC32 checksum, payload encode/decode,
+                       fragmentation
+server.py              Command Hub: registration, task queue, dispatch, timeouts, reassignment,
+                       duplicate suppression, CSV output
+worker.py              Compute node: join, heartbeats, compute, result retransmission, adaptive
+                       RTO, fragment reassembly, result cache
+harness.py             Test engine: netem, tcpdump capture, process launching, checks, archiving
+baseline_test.py       Baseline (no impairment)
+worker_crash_test.py   Worker crash
+loss_test.py           10% loss
+test_delayed_ack.py    150 ms delay on server outbound traffic
+test_fragmentation.py  Fragmented dispatches
+test_loss_sweep.py     0, 5, 10, 15 and 20% loss
+run_experiments.sh     Runs all scenarios, then the analysis
+analyze.py             Builds tables and plots from results
+ 
+3. PROTOCOL DESIGN
+ 
+Name / version: RJDAP_FLEET v1 | Transport: UDP only | Header: 20 bytes | Max packet: 512
+bytes (492 bytes of payload)
+ 
+3.1 Header (network byte order, !BBHIBBBIIB)
+--------------------------------------------
+ 
+Offset  Field             Size  Description
+------  ----------------  ----  ------------------------------------------------------------------
+0       Version           1 B   Protocol version (1)
+1       MsgType           1 B   1 JOIN, 2 HEARTBEAT, 3 DISPATCH, 4 RESULT, 5 ACK
+2       Worker_ID         2 B   Worker identity
+4       Task_ID           4 B   Task identity
+8       Attempt_Num       1 B   Dispatch attempt, echoed in the ACK
+9       Frag_Index        1 B   Fragment index
+10      Frag_Total        1 B   Total fragments (1 = unfragmented)
+11      Payload_Checksum  4 B   CRC32 over header (checksum field zeroed) + payload
+15      Timestamp         4 B   Milliseconds; workers send the low 16 bits, ACKs echo it
+19      Flags             1 B   RETRANSMISSION 0x01, DUPLICATE_RESULT 0x02; WORKER_BUSY 0x04 and
+                                JOIN_ACCEPTED 0x08 are reserved (unused)
+ 
+Payloads: DISPATCH = !II4s (range_start, range_end, target_prefix), 12 B. RESULT = !BI
+(found, value), 5 B. A dispatch packet is 32 B and a result packet is 25 B.
+ 
+3.2 Message flow
+----------------
+ 
+1. A worker sends WORKER_JOIN every 0.5 s until answered. The Hub replies with HEARTBEAT
+   carrying the Worker_ID.
+2. Workers send HEARTBEAT every 0.8 s from a separate thread.
+3. When 4 workers are alive, the Hub starts sending TASK_DISPATCH, one outstanding task
+   per idle worker.
+4. The worker computes and sends TASK_RESULT; the Hub replies ACK_RESULT.
+5. Without an ACK, the worker retransmits the result with exponential backoff, without
+   blocking new dispatches.
+6. Without a result within the task timeout, the Hub requeues the task.
+ 
+3.3 Reliability and timeouts
+----------------------------
+ 
+Mechanism                      Value
+-----------------------------  -----------------------------------------------------------
+Task timeout (reassignment)    0.35 s, static
+Suspect worker (no new tasks)  1.0 s of silence
+Dead worker                    3.0 s of silence
+Initial result RTO             0.3 s
+Adaptive result RTO            SRTT + 4*RTTVAR (alpha 1/8, beta 1/4), clamped to 0.2-2.0 s
+Backoff                        RTO doubles per retry, capped at 2.0 s
+Result transmissions           6 in total, then give up
+Fragment reassembly expiry     10 s, at most 64 fragments
+ 
+Duplicate suppression, per task: QUEUED -> PENDING -> COMPLETED, with PENDING -> QUEUED on
+timeout.
+- A result for a completed task is ACKed again but not counted
+  (duplicate_results_dropped).
+- A late result for a requeued task completes it and removes it from the queue.
+- A worker caches its results, so it does not recompute a task it has already done.
+ 
+3.4 Original mechanisms
+-----------------------
+ 
+1. Two-tier worker health: a suspect worker gets no new tasks before it is declared dead.
+2. Retry on a different worker: a requeued task avoids its previous worker unless that is
+   the only usable one.
+3. Timestamp echo for RTT: the ACK returns the result's timestamp, so each RTT sample
+   matches the transmission it answers.
+4. Fragment fields in the fixed header: fragments are matched by task and attempt, and
+   each has its own CRC32.
+ 
+3.5 Differences from known protocols
+------------------------------------
+ 
+Unlike TCP, RJDAP has no byte stream: reliability is applied to individual tasks and
+results. CoAP (RFC 7252) offers confirmable messages and acknowledgements, but RJDAP also
+defines task assignment, worker liveness and reassignment to another worker. ACKs are
+matched by task and attempt.
+ 
+4. REQUIREMENTS AND ENVIRONMENT
+ 
+- Python 3, standard library only for the protocol.
+- netem tests need Linux or WSL2, root and tc (iproute2). tcpdump is needed for pcaps.
+- matplotlib is needed for plots only.
+- run_experiments.sh records the date, kernel, Python and tc versions in
+  results/environment.txt.
+- Measure on AC power from the Linux filesystem (not /mnt/c). Short timeouts make results
+  sensitive to host timing.
+ 
+5. HOW TO RUN
+ 
+5.1 Manual run (any OS)
+-----------------------
+ 
+Run each command in its own terminal:
+ 
+    python server.py 12000
+    python worker.py 127.0.0.1 12000 1 5
+    python worker.py 127.0.0.1 12000 2 5
+    python worker.py 127.0.0.1 12000 3 5
+    python worker.py 127.0.0.1 12000 4 5
+ 
+Worker arguments: <server_ip> <server_port> <worker_id> [quit_after_seconds].
+ 
+5.2 Automated scenarios (Linux / WSL2)
+--------------------------------------
+ 
+The optional number is the repeat count.
+ 
+    sudo python3 baseline_test.py 5
+    sudo python3 worker_crash_test.py 5
+    sudo python3 loss_test.py 5
+    sudo python3 test_delayed_ack.py 5
+    sudo python3 test_fragmentation.py 5
+    sudo python3 test_loss_sweep.py 5
+    
+    # everything, then analysis
+    sudo RUNS=5 SWEEP_RUNS=5 FRAG_RUNS=5 ./run_experiments.sh
+ 
+5.3 netem commands
+------------------
+ 
+    # Loss (10% shown; the sweep uses 5, 10, 15, 20)
+    sudo tc qdisc add dev lo root netem loss 10%
+    
+    # Delay on server outbound only (source port 12000)
+    sudo tc qdisc add dev lo root handle 1: prio bands 3
+    sudo tc qdisc add dev lo parent 1:3 handle 30: netem delay 150ms
+    sudo tc filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff match ip sport 12000 0xffff flowid 1:3
+    
+    # Remove
+    sudo tc qdisc del dev lo root
+ 
+The test scripts apply and remove these automatically.
+ 
+Worker crash: the test adds a 5 s delay to a temporary copy of worker 1, then hard-kills
+it once it receives a task.
+ 
+6. SCENARIOS AND ACCEPTANCE CRITERIA
+====================================
+ 
+Scenario       Criteria checked
+-------------  -----------------------------------------------------------------------------
+Baseline       All 1000 tasks complete, zero duplicate results, exactly 1000 computations
+Worker crash   Worker 1 killed, all tasks complete, its tasks finished by workers 2-4
+10% loss       All tasks complete, none counted twice, duplicate suppression triggers
+Delayed ACKs   All tasks complete, no crashes, workers exit, no result given up
+Fragmentation  At least 3000 fragments sent, 1000 dispatches reassembled, none counted twice
+Loss sweep     All tasks complete, none counted twice, no crashes
+ 
+7. METRICS
+==========
+ 
+Metric                                                                        Source
+----------------------------------------------------------------------------  ------------------------------
+Total completion time, reassigned tasks, duplicates dropped, corrupt packets  server_summary.csv
+Worker idle and compute time, retransmits, tasks given up                     worker_<id>_summary.csv
+Task distribution and attempts                                                server_tasks.csv
+ 
+8. OUTPUT FILES AND REPRODUCIBILITY
+===================================
+ 
+Each run is saved in results/<scenario>_<timestamp>_run<k>/ with server and worker logs,
+summary CSVs, console output (_run_*.txt) and capture.pcap (when run as root with
+tcpdump).
+ 
+python3 analyze.py writes all_runs.csv, summary_stats.csv, per-scenario bar charts and
+loss sweep line plots to analysis/. Move old results out of results/ first.
+ 
+Task ranges and the target prefix are fixed. netem packet loss is random and not seeded,
+so results vary between runs.
+ 
+9. RESULTS: RUN OF 19 DECEMBER (FROM /MNT/C)
+============================================
+ 
+Median [min - max].
+ 
+Scenario       Runs passed  Time (s)             Reassigned     Duplicates dropped  Retransmits
+-------------  -----------  -------------------  -------------  ------------------  ------------------------------
+Baseline       1/5          30.09 [26.96-34.81]  0 [0-0]        1 [0-4]             1 [0-4]
+Worker crash   5/5          27.96 [26.96-30.71]  2 [2-3]        0 [0-1]             not recorded here
+10% loss       5/5          36.63 [35.20-37.68]  121 [104-130]  124 [106-147]       240 [226-272]
+Delayed ACKs   5/5          49.21 [49.04-50.42]  0 [0-1]        29 [19-31]          29 [18-31]
+Fragmentation  2/2          32.90 [32.56-33.23]  0 [0-0]        0.5 [0-1]           0.5 [0-1]
+ 
+Loss sweep (3 runs per level, all passed):
+ 
+Loss  Time (s)                Reassigned     Duplicates dropped  Retransmits
+----  ----------------------  -------------  ------------------  -------------
+0%    29.40 [28.43-30.11]     0 [0-0]        4 [0-4]             4 [0-4]
+5%    32.33 [30.54-32.57]     57 [50-67]     58 [50-77]          117 [107-132]
+10%   49.39 [42.68-63.33]     132 [118-134]  116 [90-121]        230 [192-236]
+15%   74.87 [51.05-100.45]    208 [185-212]  206 [204-218]       422 [388-435]
+20%   164.41 [105.61-198.57]  303 [276-315]  291 [276-313]       576 [547-591]
+ 
+A later baseline run on AC power from the Linux filesystem passed.
+ 
+Variance: netem drops packets at random, so reassignment counts and completion times
+differ between runs. Under high loss, workers can also exit early (see Limitations), which
+lengthens some runs.
+ 
+10. LIMITATIONS AND FUTURE WORK
+===============================
+ 
+- The task timeout is static (0.35 s); only the worker's RTO is adaptive.
+- A worker exits after a period with nothing received. Under heavy loss this can leave
+  fewer workers for the rest of the run.
+- The Hub is single-threaded and keeps state in memory, so a Hub crash loses the queue.
+- Losing one fragment means the whole task must be dispatched again.
+- The Hub does not verify results; CRC32 only detects corruption.
+- No authentication or encryption.
+- All experiments use loopback, not a real multi-host network.
+ 
+11. REFERENCES
+==============
+ 
+- RFC 768, User Datagram Protocol
+- RFC 6298, Computing TCP's Retransmission Timer
+- RFC 7252, The Constrained Application Protocol (CoAP)
+- Python documentation: socket, struct, binascii, hashlib
+- Linux tc-netem(8)
