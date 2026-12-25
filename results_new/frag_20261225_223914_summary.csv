@@ -1,0 +1,6 @@
+run,passed,total_completion_time_s,reassigned_task_count,duplicate_results_dropped,corrupt_packets,worker_retransmits,worker_gave_up,tasks_computed,fragments_sent,fragmented_dispatches,worker_idle_time_ms,worker_compute_time_ms,pad_bytes
+1,1,0.197,0,0,0,0,0,1000,3000,1000,837.3,367.1,1200
+2,1,0.178,0,0,0,0,0,1000,3000,1000,850.0,341.8,1200
+3,1,0.178,0,0,0,0,0,1000,3000,1000,782.5,345.1,1200
+4,1,0.186,0,0,0,0,0,1000,3000,1000,797.2,367.2,1200
+5,1,0.189,0,0,0,0,0,1000,3000,1000,821.9,360.8,1200
